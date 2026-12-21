@@ -17,6 +17,6 @@ local_path_override(
 
 git_override(
     module_name = "rattle_time",
-    commit = "a0c75f91e3c792e3edfb6509529ebdc09467f449",
+    commit = "d1a7cfdcaf5fb4b8cb91f0476847525039bc0cef",
     remote = "https://github.com/PraxisGrove/rattle-time.git",
 )
