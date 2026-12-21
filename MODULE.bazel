@@ -1,0 +1,22 @@
+# SPDX-License-Identifier: Apache-2.0
+
+"""rattle-cron: 5/6-field POSIX & Vixie Cron parser and leap-year-aware schedule evaluator."""
+
+module(
+    name = "rattle_cron",
+    version = "0.1.0",
+)
+
+bazel_dep(name = "rattle")
+bazel_dep(name = "rattle_time", version = "0.1.0")
+
+local_path_override(
+    module_name = "rattle",
+    path = "../rattle/rattle",
+)
+
+git_override(
+    module_name = "rattle_time",
+    commit = "a0c75f91e3c792e3edfb6509529ebdc09467f449",
+    remote = "https://github.com/PraxisGrove/rattle-time.git",
+)

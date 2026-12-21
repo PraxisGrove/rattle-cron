@@ -1,0 +1,418 @@
+// SPDX-License-Identifier: Apache-2.0
+
+//! `rattle-cron`: 5-field and 6-field Cron expression parser and leap-year-aware
+//! bitset schedule evaluator over `rattle_time::UtcDateTime`.
+
+#![targets("x86_64-linux")]
+#![dialect(Rust)]
+
+use rattle_time::{UtcDateTime, days_from_civil, days_in_month, weekday_from_days};
+use std::vec::Vec;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CronError {
+    EmptyExpression,
+    InvalidFieldCount(usize),
+    InvalidSyntax,
+    ValueOutOfRange,
+    ZeroStep,
+    InvertedRange,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CronSchedule {
+    seconds: u64,        // bits 0..=59
+    minutes: u64,        // bits 0..=59
+    hours: u64,          // bits 0..=23
+    days_of_month: u64,  // bits 1..=31
+    months: u64,         // bits 1..=12
+    days_of_week: u64,   // bits 0..=6 (0 = Sunday)
+    dom_wildcard: bool,
+    dow_wildcard: bool,
+}
+
+impl CronSchedule {
+    pub fn parse(expr: &str) -> Result<CronSchedule, CronError> {
+        let trimmed = expr.trim();
+        if trimmed.is_empty() {
+            return Err(CronError::EmptyExpression);
+        }
+
+        let expanded = match trimmed.to_ascii_lowercase().as_str() {
+            "@yearly" | "@annually" => Some("0 0 0 1 1 *"),
+            "@monthly" => Some("0 0 0 1 * *"),
+            "@weekly" => Some("0 0 0 * * 0"),
+            "@daily" | "@midnight" => Some("0 0 0 * * *"),
+            "@hourly" => Some("0 0 * * * *"),
+            _ => None,
+        };
+        let canonical = expanded.unwrap_or(trimmed);
+        let fields: Vec<&str> = canonical.split_whitespace().collect();
+
+        let (sec_str, min_str, hour_str, dom_str, mon_str, dow_str) = match fields.len() {
+            5 => ("0", fields[0], fields[1], fields[2], fields[3], fields[4]),
+            6 => (
+                fields[0], fields[1], fields[2], fields[3], fields[4], fields[5],
+            ),
+            other => return Err(CronError::InvalidFieldCount(other)),
+        };
+
+        let (seconds, _) = parse_field(sec_str, 0, 59, FieldKind::Numeric)?;
+        let (minutes, _) = parse_field(min_str, 0, 59, FieldKind::Numeric)?;
+        let (hours, _) = parse_field(hour_str, 0, 23, FieldKind::Numeric)?;
+        let (days_of_month, dom_wildcard) = parse_field(dom_str, 1, 31, FieldKind::Numeric)?;
+        let (months, _) = parse_field(mon_str, 1, 12, FieldKind::Month)?;
+        let (days_of_week, dow_wildcard) = parse_field(dow_str, 0, 7, FieldKind::DayOfWeek)?;
+
+        Ok(CronSchedule {
+            seconds,
+            minutes,
+            hours,
+            days_of_month,
+            months,
+            days_of_week,
+            dom_wildcard,
+            dow_wildcard,
+        })
+    }
+
+    fn day_matches(&self, year: i32, month: u8, day: u8) -> bool {
+        let max_d = days_in_month(year, month);
+        if day == 0 || day > max_d {
+            return false;
+        }
+        let dom_ok = (self.days_of_month & (1u64 << day)) != 0;
+        let wd = weekday_from_days(days_from_civil(year, month, day));
+        let dow_ok = (self.days_of_week & (1u64 << wd)) != 0;
+
+        if !self.dom_wildcard && !self.dow_wildcard {
+            // Vixie Cron rule: when both DOM and DOW are explicitly restricted, match union.
+            dom_ok || dow_ok
+        } else {
+            dom_ok && dow_ok
+        }
+    }
+
+    /// Checks whether `dt` matches this Cron schedule (ignoring sub-second milliseconds if `dt.millisecond == 0`).
+    pub fn matches(&self, dt: UtcDateTime) -> bool {
+        if dt.millisecond != 0 || dt.second > 59 {
+            return false;
+        }
+        (self.months & (1u64 << dt.month)) != 0
+            && self.day_matches(dt.year, dt.month, dt.day)
+            && (self.hours & (1u64 << dt.hour)) != 0
+            && (self.minutes & (1u64 << dt.minute)) != 0
+            && (self.seconds & (1u64 << dt.second)) != 0
+    }
+
+    /// Computes the earliest scheduled `UtcDateTime` strictly greater than `after`.
+    /// Searches up to 8 calendar years ahead (covering century non-leap boundaries like Feb 29 across 2100).
+    pub fn next_after(&self, after: UtcDateTime) -> Option<UtcDateTime> {
+        let start = UtcDateTime::from_unix_secs(after.to_unix_secs() + 1);
+        let max_year = start.year.saturating_add(8);
+
+        let mut year = start.year;
+        let mut month = start.month;
+        let mut day = start.day;
+        let mut hour = start.hour;
+        let mut minute = start.minute;
+        let mut second = start.second;
+
+        while year <= max_year {
+            // 1. Month
+            if let Some(next_m) = next_set_bit(self.months, month, 12) {
+                if next_m != month {
+                    month = next_m;
+                    day = 1;
+                    hour = 0;
+                    minute = 0;
+                    second = 0;
+                }
+            } else {
+                year += 1;
+                month = 1;
+                day = 1;
+                hour = 0;
+                minute = 0;
+                second = 0;
+                continue;
+            }
+
+            // 2. Day of month / week
+            let max_d = days_in_month(year, month);
+            if day > max_d || !self.day_matches(year, month, day) {
+                let mut found_day = None;
+                let mut cand = day.saturating_add(1);
+                while cand <= max_d {
+                    if self.day_matches(year, month, cand) {
+                        found_day = Some(cand);
+                        break;
+                    }
+                    cand += 1;
+                }
+                if let Some(d) = found_day {
+                    day = d;
+                    hour = 0;
+                    minute = 0;
+                    second = 0;
+                } else {
+                    month += 1;
+                    if month > 12 {
+                        year += 1;
+                        month = 1;
+                    }
+                    day = 1;
+                    hour = 0;
+                    minute = 0;
+                    second = 0;
+                    continue;
+                }
+            }
+
+            // 3. Hour
+            if let Some(next_h) = next_set_bit(self.hours, hour, 23) {
+                if next_h != hour {
+                    hour = next_h;
+                    minute = 0;
+                    second = 0;
+                }
+            } else {
+                day += 1;
+                hour = 0;
+                minute = 0;
+                second = 0;
+                continue;
+            }
+
+            // 4. Minute
+            if let Some(next_min) = next_set_bit(self.minutes, minute, 59) {
+                if next_min != minute {
+                    minute = next_min;
+                    second = 0;
+                }
+            } else {
+                hour += 1;
+                minute = 0;
+                second = 0;
+                if hour > 23 {
+                    day += 1;
+                    hour = 0;
+                }
+                continue;
+            }
+
+            // 5. Second
+            if let Some(next_sec) = next_set_bit(self.seconds, second, 59) {
+                return UtcDateTime::new(year, month, day, hour, minute, next_sec, 0).ok();
+            } else {
+                minute += 1;
+                second = 0;
+                if minute > 59 {
+                    hour += 1;
+                    minute = 0;
+                    if hour > 23 {
+                        day += 1;
+                        hour = 0;
+                    }
+                }
+                continue;
+            }
+        }
+
+        None
+    }
+
+    pub fn upcoming(&self, after: UtcDateTime, count: usize) -> Vec<UtcDateTime> {
+        let mut out = Vec::with_capacity(count);
+        let mut cur = after;
+        for _ in 0..count {
+            match self.next_after(cur) {
+                Some(next) => {
+                    out.push(next);
+                    cur = next;
+                }
+                None => break,
+            }
+        }
+        out
+    }
+}
+
+#[derive(Clone, Copy)]
+enum FieldKind {
+    Numeric,
+    Month,
+    DayOfWeek,
+}
+
+fn next_set_bit(mask: u64, from: u8, max_inclusive: u8) -> Option<u8> {
+    if from > max_inclusive {
+        return None;
+    }
+    let shifted = mask >> from;
+    if shifted == 0 {
+        return None;
+    }
+    let bit = from + (shifted.trailing_zeros() as u8);
+    if bit <= max_inclusive {
+        Some(bit)
+    } else {
+        None
+    }
+}
+
+fn parse_atom(token: &str, min: u8, max: u8, kind: FieldKind) -> Result<u8, CronError> {
+    let val = match kind {
+        FieldKind::Month => match token.to_ascii_uppercase().as_str() {
+            "JAN" => Some(1),
+            "FEB" => Some(2),
+            "MAR" => Some(3),
+            "APR" => Some(4),
+            "MAY" => Some(5),
+            "JUN" => Some(6),
+            "JUL" => Some(7),
+            "AUG" => Some(8),
+            "SEP" => Some(9),
+            "OCT" => Some(10),
+            "NOV" => Some(11),
+            "DEC" => Some(12),
+            _ => None,
+        },
+        FieldKind::DayOfWeek => match token.to_ascii_uppercase().as_str() {
+            "SUN" => Some(0),
+            "MON" => Some(1),
+            "TUE" => Some(2),
+            "WED" => Some(3),
+            "THU" => Some(4),
+            "FRI" => Some(5),
+            "SAT" => Some(6),
+            _ => None,
+        },
+        FieldKind::Numeric => None,
+    };
+
+    let parsed = match val {
+        Some(v) => v,
+        None => token.parse::<u8>().map_err(|_| CronError::InvalidSyntax)?,
+    };
+    if parsed < min || parsed > max {
+        return Err(CronError::ValueOutOfRange);
+    }
+    Ok(parsed)
+}
+
+fn parse_field(
+    field: &str,
+    min: u8,
+    max: u8,
+    kind: FieldKind,
+) -> Result<(u64, bool), CronError> {
+    if field == "*" || field == "?" {
+        let mut mask = 0u64;
+        let mut v = min;
+        while v <= max {
+            let norm = if matches!(kind, FieldKind::DayOfWeek) && v == 7 {
+                0
+            } else {
+                v
+            };
+            mask |= 1u64 << norm;
+            v += 1;
+        }
+        return Ok((mask, true));
+    }
+
+    let mut mask = 0u64;
+    for part in field.split(',') {
+        if part.is_empty() {
+            return Err(CronError::InvalidSyntax);
+        }
+        let (range_part, step) = if let Some((lhs, rhs)) = part.split_once('/') {
+            let s: u8 = rhs.parse().map_err(|_| CronError::InvalidSyntax)?;
+            if s == 0 {
+                return Err(CronError::ZeroStep);
+            }
+            (lhs, s)
+        } else {
+            (part, 1u8)
+        };
+
+        let (start, end) = if range_part == "*" || range_part == "?" {
+            (min, max)
+        } else if let Some((a, b)) = range_part.split_once('-') {
+            let lo = parse_atom(a, min, max, kind)?;
+            let hi = parse_atom(b, min, max, kind)?;
+            if lo > hi {
+                return Err(CronError::InvertedRange);
+            }
+            (lo, hi)
+        } else {
+            let single = parse_atom(range_part, min, max, kind)?;
+            if part.contains('/') {
+                (single, max)
+            } else {
+                (single, single)
+            }
+        };
+
+        let mut v = start;
+        while v <= end {
+            let norm = if matches!(kind, FieldKind::DayOfWeek) && v == 7 {
+                0
+            } else {
+                v
+            };
+            mask |= 1u64 << norm;
+            match v.checked_add(step) {
+                Some(nv) => v = nv,
+                None => break,
+            }
+        }
+    }
+
+    if mask == 0 {
+        return Err(CronError::InvalidSyntax);
+    }
+    Ok((mask, false))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{CronError, CronSchedule};
+    use rattle_time::UtcDateTime;
+
+    #[test]
+    fn five_and_six_field_cron_and_named_weekdays_schedule_accurately() {
+        let sched = CronSchedule::parse("*/15 9-17 * * MON-FRI").unwrap();
+        // Friday 2026-12-18T17:45:00Z -> next is Monday 2026-12-21T09:00:00Z!
+        let fri_last = UtcDateTime::parse_rfc3339("2026-12-18T17:45:00Z").unwrap();
+        assert!(sched.matches(fri_last));
+        let next = sched.next_after(fri_last).unwrap();
+        assert_eq!(next.to_rfc3339(), "2026-12-21T09:00:00Z");
+
+        // 6-field with seconds
+        let sec_sched = CronSchedule::parse("30 */10 * * * *").unwrap();
+        let t0 = UtcDateTime::parse_rfc3339("2026-12-21T10:00:30Z").unwrap();
+        let upcoming = sec_sched.upcoming(t0, 3);
+        assert_eq!(upcoming[0].to_rfc3339(), "2026-12-21T10:10:30Z");
+        assert_eq!(upcoming[1].to_rfc3339(), "2026-12-21T10:20:30Z");
+        assert_eq!(upcoming[2].to_rfc3339(), "2026-12-21T10:30:30Z");
+    }
+
+    #[test]
+    fn leap_year_feb_29_jumps_across_century_non_leap_year_2100() {
+        let leap = CronSchedule::parse("0 0 29 FEB *").unwrap();
+        // 2096 is a leap year, 2100 is NOT a leap year -> must jump straight to 2104-02-29!
+        let t_2096 = UtcDateTime::new(2096, 2, 29, 0, 0, 0, 0).unwrap();
+        assert!(leap.matches(t_2096));
+        let next = leap.next_after(t_2096).unwrap();
+        assert_eq!(next.year, 2104);
+        assert_eq!(next.month, 2);
+        assert_eq!(next.day, 29);
+
+        assert_eq!(
+            CronSchedule::parse("*/0 * * * *"),
+            Err(CronError::ZeroStep)
+        );
+    }
+}
